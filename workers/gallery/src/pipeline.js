@@ -4,6 +4,7 @@ import { HOUSE_STYLE_V1, HOUSE_STYLE_V2, HOUSE_STYLE_V3 } from "./house-style.js
 import { mechanicalCheck, aiCheck, extractJsonObject } from "./verify.js";
 import { sendNotify } from "./notify.js";
 import { activePlanners, planWith } from "./planners.js";
+import { invalidateCatalog } from "./store.js";
 
 const AXIS_BY_WEEKDAY = ["productivity", "lighten", "laugh", "insight", "decide", "wonder", "duo"];
 const AXIS_LABELS = {
@@ -795,6 +796,7 @@ export async function runPipeline(env, ctx, opts = {}) {
     await env.DB.prepare("UPDATE signals SET used_by=? WHERE id=?").bind(slug, directive.signalId).run();
   }
   await env.CACHE.delete("consecutiveFailures");
+  await invalidateCatalog(env);
   await finishRun(env, runId, {
     outcome: "published",
     cost: costState.usd,

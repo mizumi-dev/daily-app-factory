@@ -160,7 +160,9 @@ async function appsJson(request, env, url) {
     perPage: Math.min(200, Number(url.searchParams.get("per_page")) || 12),
   });
   const f = await facets(env);
-  return json({ ...result, facets: f });
+  const res = json({ ...result, facets: f });
+  res.headers.set("X-Robots-Tag", "noindex");
+  return res;
 }
 
 function json(data, status = 200) {
@@ -228,7 +230,9 @@ async function sitemap(request, env, url) {
     urls.push(`<url><loc>${origin}/app/${esc(app.slug)}</loc></url>`);
   }
   const body = `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.join("")}</urlset>`;
-  return new Response(body, { headers: { "Content-Type": "application/xml; charset=utf-8" } });
+  return new Response(body, {
+    headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=3600" },
+  });
 }
 
 async function feed(request, env, url) {
@@ -256,11 +260,15 @@ async function feed(request, env, url) {
   ${items}
 </channel>
 </rss>`;
-  return new Response(body, { headers: { "Content-Type": "application/rss+xml; charset=utf-8" } });
+  return new Response(body, {
+    headers: { "Content-Type": "application/rss+xml; charset=utf-8", "Cache-Control": "public, max-age=900" },
+  });
 }
 
 function robots(url) {
-  return new Response(`User-agent: *\nAllow: /\nSitemap: ${url.origin}/sitemap.xml\n`, {
-    headers: { "Content-Type": "text/plain; charset=utf-8" },
-  });
+  // ?付きの絞り込み URL や API はクローラーから外す（組み合わせが多く D1 の読み取りが増えるため）
+  return new Response(
+    `User-agent: *\nDisallow: /api/\nDisallow: /brief/\nDisallow: /_\nDisallow: /*?\nAllow: /\n\nSitemap: ${url.origin}/sitemap.xml\n`,
+    { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=86400" } },
+  );
 }

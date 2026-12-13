@@ -48,101 +48,177 @@ export function sortKeys() {
   return Object.keys(SORTS);
 }
 
-function ftsToken(s) {
-  return '"' + String(s).replace(/"/g, '""') + '"';
+// 一覧・ファセットは「live な全アプリ + 全タグ」（数十件）を KV にキャッシュし、Worker 内で計算する。
+// D1 の読み取りはアクセス数に比例せず、最大で 10 分に 1 回（約 140 行）になる。
+const CATALOG_KEY = "catalog:v1";
+const CATALOG_FRESH_MS = 10 * 60 * 1000; // この時間を過ぎたら D1 から作り直す
+const CATALOG_KV_TTL_SEC = 7 * 86400; // D1 が使えない時の予備として KV には長めに残す
+const CATALOG_MEMORY_MS = 60 * 1000; // isolate 内のメモリキャッシュ
+let catalogMemo = null; // { at, data }
+
+async function buildCatalogFromD1(env) {
+  const [appsRes, tagsRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT slug, title, tagline, description, axis, origin, published_at, bytes, views, reactions, planner, adopted_planner, has_minutes
+       FROM apps WHERE status = 'live'`
+    ),
+    // ORDER BY tag で SQLite の並び（BINARY 照合）をそのまま保つ
+    env.DB.prepare(`SELECT slug, tag FROM app_tags ORDER BY tag`)
+  ]);
+  const apps = appsRes.results.map((r) => ({ ...r, tags: [] }));
+  const bySlug = new Map(apps.map((a) => [a.slug, a]));
+  const tagOrder = []; // タグ名の並び順（ファセットの同数時の並びに使う）
+  const tagSeen = new Set();
+  for (const t of tagsRes.results) {
+    const app = bySlug.get(t.slug);
+    if (!app) continue; // live でないアプリのタグは捨てる
+    app.tags.push(t.tag);
+    if (!tagSeen.has(t.tag)) {
+      tagSeen.add(t.tag);
+      tagOrder.push(t.tag);
+    }
+  }
+  return { builtAt: Date.now(), apps, facets: computeFacets(apps, tagOrder) };
+}
+
+function computeFacets(apps, tagOrder) {
+  const axisCount = new Map();
+  const originCount = new Map();
+  const tagCount = new Map();
+  for (const a of apps) {
+    axisCount.set(a.axis, (axisCount.get(a.axis) || 0) + 1);
+    originCount.set(a.origin, (originCount.get(a.origin) || 0) + 1);
+    for (const t of a.tags) tagCount.set(t, (tagCount.get(t) || 0) + 1);
+  }
+  const rank = new Map(tagOrder.map((t, i) => [t, i]));
+  const asc = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  return {
+    // ORDER BY c DESC, axis
+    axes: [...axisCount].map(([axis, c]) => ({ axis, c })).sort((x, y) => y.c - x.c || asc(x.axis, y.axis)),
+    // ORDER BY c DESC, t.tag LIMIT 20
+    tags: [...tagCount]
+      .map(([tag, c]) => ({ tag, c }))
+      .sort((x, y) => y.c - x.c || rank.get(x.tag) - rank.get(y.tag))
+      .slice(0, 20),
+    // GROUP BY origin（SQLite は origin 順で返す）
+    origins: [...originCount].map(([origin, c]) => ({ origin, c })).sort((x, y) => asc(x.origin, y.origin))
+  };
+}
+
+async function loadCatalog(env) {
+  const now = Date.now();
+  if (catalogMemo && now - catalogMemo.at < CATALOG_MEMORY_MS) return catalogMemo.data;
+  let cached = null;
+  if (env.CACHE) {
+    try {
+      cached = await env.CACHE.get(CATALOG_KEY, "json");
+    } catch {
+      cached = null;
+    }
+  }
+  let data = cached;
+  if (!cached || now - (cached.builtAt || 0) > CATALOG_FRESH_MS) {
+    try {
+      data = await buildCatalogFromD1(env);
+      if (env.CACHE) {
+        try {
+          await env.CACHE.put(CATALOG_KEY, JSON.stringify(data), { expirationTtl: CATALOG_KV_TTL_SEC });
+        } catch {
+        }
+      }
+    } catch (err) {
+      // D1 が上限超過などで失敗したときは、古くてもスナップショットを返してサイトを止めない
+      if (!cached) throw err;
+      data = cached;
+    }
+  }
+  catalogMemo = { at: now, data };
+  return data;
+}
+
+// 新しいアプリを公開した直後に呼ぶ（pipeline.js の公開処理の最後）
+export async function invalidateCatalog(env) {
+  catalogMemo = null;
+  if (env.CACHE) {
+    try {
+      await env.CACHE.delete(CATALOG_KEY);
+    } catch {
+    }
+  }
+}
+
+// 検索: 3 文字以上は空白区切りの各語を AND で部分一致（FTS5 trigram と同じ考え方）、
+// 1〜2 文字は文字列全体で部分一致（LIKE '%q%' と同じ）。英字の大文字小文字は区別しない。
+function matchesQuery(app, q) {
+  const fields = [app.title, app.tagline, app.description].map((s) => String(s || "").toLowerCase());
+  const tags = app.tags.map((t) => String(t).toLowerCase());
+  const hit = (needle) => fields.some((f) => f.includes(needle)) || tags.some((t) => t.includes(needle));
+  const lower = q.toLowerCase();
+  if (q.length >= 3) return lower.split(/\s+/).filter(Boolean).every(hit);
+  return hit(lower);
+}
+
+function sortApps(list, sort) {
+  const pubDesc = (a, b) => (a.published_at < b.published_at ? 1 : a.published_at > b.published_at ? -1 : 0);
+  const slugAsc = (a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0); // 同時刻の並びを固定する
+  const out = list.slice();
+  switch (sort) {
+    case "old":
+      return out.sort((a, b) => -pubDesc(a, b) || slugAsc(a, b));
+    case "popular":
+      return out.sort((a, b) => b.views - a.views || pubDesc(a, b) || slugAsc(a, b));
+    case "loved":
+      return out.sort((a, b) => b.reactions - a.reactions || pubDesc(a, b) || slugAsc(a, b));
+    case "rising": {
+      const now = Date.now();
+      const score = (a) => Number(a.views) / ((now - Date.parse(a.published_at)) / 864e5 + 1);
+      return out.sort((a, b) => score(b) - score(a) || slugAsc(a, b));
+    }
+    case "random":
+      for (let i = out.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [out[i], out[j]] = [out[j], out[i]];
+      }
+      return out;
+    default:
+      return out.sort((a, b) => pubDesc(a, b) || slugAsc(a, b));
+  }
 }
 
 export async function listApps(env, opts = {}) {
   const perPage = Math.min(500, Math.max(1, opts.perPage || 12));
   const page = Math.max(1, opts.page || 1);
-  const where = ["status = 'live'"];
-  const params = [];
-
+  const catalog = await loadCatalog(env);
+  let list = catalog.apps;
   if (opts.axis) {
-    const list = String(opts.axis).split(",").filter(Boolean);
-    if (list.length) {
-      where.push(`axis IN (${list.map(() => "?").join(",")})`);
-      params.push(...list);
-    }
+    const set = new Set(String(opts.axis).split(",").filter(Boolean));
+    if (set.size) list = list.filter((a) => set.has(a.axis));
   }
-  if (opts.origin) {
-    where.push("origin = ?");
-    params.push(opts.origin);
-  }
-  if (opts.tag) {
-    where.push("EXISTS (SELECT 1 FROM app_tags t WHERE t.slug = apps.slug AND t.tag = ?)");
-    params.push(opts.tag);
-  }
+  if (opts.origin) list = list.filter((a) => a.origin === opts.origin);
+  if (opts.tag) list = list.filter((a) => a.tags.includes(opts.tag));
   const q = (opts.q || "").trim();
-  if (q.length >= 3) {
-    const fts = q.split(/\s+/).map(ftsToken).join(" AND ");
-    where.push("apps.slug IN (SELECT slug FROM apps_fts WHERE apps_fts MATCH ?)");
-    params.push(fts);
-  } else if (q.length > 0) {
-    const like = `%${q}%`;
-    where.push(
-      `(title LIKE ? OR tagline LIKE ? OR description LIKE ? OR EXISTS (SELECT 1 FROM app_tags t2 WHERE t2.slug = apps.slug AND t2.tag LIKE ?))`
-    );
-    params.push(like, like, like, like);
-  }
-
-  const whereSql = where.join(" AND ");
-  const orderBy = SORTS[opts.sort] || SORTS.new;
-  const totalRow = await env.DB.prepare(`SELECT COUNT(*) AS c FROM apps WHERE ${whereSql}`)
-    .bind(...params)
-    .first();
-  const total = totalRow ? Number(totalRow.c) : 0;
-  const rows = await env.DB.prepare(
-    `SELECT slug, title, tagline, description, axis, origin, published_at, bytes, views, reactions, planner, adopted_planner, has_minutes
-     FROM apps WHERE ${whereSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
-  )
-    .bind(...params, perPage, (page - 1) * perPage)
-    .all();
-
-  const slugs = rows.results.map((r) => r.slug);
-  const tagsBySlug = new Map();
-  if (slugs.length) {
-    const tagRows = await env.DB.prepare(
-      `SELECT slug, tag FROM app_tags WHERE slug IN (${slugs.map(() => "?").join(",")}) ORDER BY tag`
-    )
-      .bind(...slugs)
-      .all();
-    for (const t of tagRows.results) {
-      if (!tagsBySlug.has(t.slug)) tagsBySlug.set(t.slug, []);
-      tagsBySlug.get(t.slug).push(t.tag);
-    }
-  }
-
-  const apps = rows.results.map((r) => ({ ...r, tags: tagsBySlug.get(r.slug) || [] }));
-  return { apps, total, page, perPage };
+  if (q.length > 0) list = list.filter((a) => matchesQuery(a, q));
+  const sorted = sortApps(list, SORTS[opts.sort] ? opts.sort : "new");
+  const start = (page - 1) * perPage;
+  const apps = sorted.slice(start, start + perPage).map((a) => ({ ...a, tags: a.tags.slice() }));
+  return { apps, total: sorted.length, page, perPage };
 }
 
 export async function getApp(env, slug) {
+  const catalog = await loadCatalog(env);
+  const hit = catalog.apps.find((a) => a.slug === slug);
+  if (hit) return { ...hit, tags: hit.tags.slice() };
+  // 公開直後でまだキャッシュに入っていないアプリだけ D1 を見る（主キー検索なので数行）
   const row = await env.DB.prepare(
     `SELECT slug, title, tagline, description, axis, origin, published_at, bytes, views, reactions, planner, adopted_planner, has_minutes
      FROM apps WHERE slug = ? AND status = 'live'`
-  )
-    .bind(slug)
-    .first();
+  ).bind(slug).first();
   if (!row) return null;
   const tagRows = await env.DB.prepare(`SELECT tag FROM app_tags WHERE slug = ? ORDER BY tag`).bind(slug).all();
   return { ...row, tags: tagRows.results.map((t) => t.tag) };
 }
 
 export async function facets(env) {
-  const [axes, tags, origins] = await Promise.all([
-    env.DB.prepare(
-      `SELECT axis, COUNT(*) AS c FROM apps WHERE status = 'live' GROUP BY axis ORDER BY c DESC, axis`
-    ).all(),
-    env.DB.prepare(
-      `SELECT t.tag, COUNT(*) AS c FROM app_tags t JOIN apps a ON a.slug = t.slug
-       WHERE a.status = 'live' GROUP BY t.tag ORDER BY c DESC, t.tag LIMIT 20`
-    ).all(),
-    env.DB.prepare(`SELECT origin, COUNT(*) AS c FROM apps WHERE status = 'live' GROUP BY origin`).all(),
-  ]);
-  return {
-    axes: axes.results,
-    tags: tags.results,
-    origins: origins.results,
-  };
+  const catalog = await loadCatalog(env);
+  return catalog.facets;
 }
