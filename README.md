@@ -49,6 +49,8 @@ npm run seed                                       # 本番 D1/R2 に投入
 npm run deploy
 ```
 
+2回目以降の公開は Cloudflare の Workers Builds（GitHub 連携）で自動化している。`main` にマージすると Production の Deploy command `npm run deploy` が走り、Worker が公開される。`main` 以外のブランチは Preview command `npx wrangler preview` のままにし、本番には出さない。手元からの `npm run deploy` も引き続き使える。
+
 ルーティング: `/`（ギャラリー SSR）・`/api/apps`（JSON）・`/app/:slug`（アプリ本体）・`/app/:slug/thumb.svg`・`/sitemap.xml`・`/feed.xml`。
 
 ## Phase 3: お題投稿欄
